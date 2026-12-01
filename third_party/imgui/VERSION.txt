@@ -1,0 +1,1 @@
+Dear ImGui v1.93.1 (https://github.com/ocornut/imgui, commit 1ddd7ee). Unmodified: core files + backends/imgui_impl_win32 and imgui_impl_dx11. MIT license, see LICENSE.txt.

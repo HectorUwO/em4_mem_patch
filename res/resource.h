@@ -1,0 +1,2 @@
+#define IDR_BORDERLESS_DLL 101
+#define IDR_EM4S_EXE 102

@@ -1,46 +1,91 @@
-![EM4 Memory Patcher Logo](https://raw.githubusercontent.com/annabelsandford/em4_mem_patch/main/em4p_trns.png)
-## Emergency 4 Memory Patcher
+## EM4 Memory Patcher (open source rewrite)
 
-[![License](https://img.shields.io/badge/License-BSD%203--Clause-orange.svg)](https://opensource.org/licenses/BSD-3-Clause) [![Platform](https://img.shields.io/badge/Platform-Windows-brightgreen.svg)](https://www.microsoft.com/en-us/windows) ![GitHub all releases](https://img.shields.io/github/downloads/annabelsandford/em4_mem_patch/total)
+[![License](https://img.shields.io/badge/License-BSD%203--Clause-orange.svg)](LICENSE) ![Platform](https://img.shields.io/badge/Platform-Windows-brightgreen.svg)
 
-The EM4 Memory Patcher is a tool designed to address memory-related issues and crashes that players may encounter while playing Emergency 4. It goes beyond mere memory expansion, offering a solution to enhance the stability and robustness of the game executable. By not only increasing memory capacity but also reworking and optimizing the game executable, this patcher provides players with a more reliable and enjoyable gaming experience.
+A small, fully open source tool that makes **EMERGENCY 4** and **911: First Responders**
+*large address aware*: the game may then use up to 4 GB of memory on 64-bit Windows instead
+of 2 GB. That is what helps with the "out of memory" crashes heavy mods cause.
 
-## Key Features
+This is an independent fork of [annabelsandford/em4_mem_patch](https://github.com/annabelsandford/em4_mem_patch).
+Everything the program does is in `src/`, and the release binaries are built from exactly that code.
 
-- **Enhanced Memory Support**: The EM4 Memory Patcher significantly boosts the memory capacity of the Emergency 4 executable. This expansion enables the game to process larger volumes of data more efficiently, effectively reducing crashes attributed to memory limitations.
+### What it does, exactly
 
-- **Overhaul**: Beyond memory enhancements, the EM4 Memory Patcher undertakes a holistic approach to improve the game's performance. It restructures, adjusts, and optimizes the game executable to make it more robust and resilient, leading to fewer crashes and smoother gameplay.
+It flips one bit in the executable's header: `IMAGE_FILE_LARGE_ADDRESS_AWARE` (`0x0020` in the
+COFF `Characteristics`). On the Steam executable that is **one byte** of the file. Nothing else in the
+game is modified. If the header carries a checksum (retail builds do), it is recomputed.
 
-- **Versatile Compatibility**: The EM4 Memory Patcher integrates with various versions of Emergency 4, ensuring compatibility across different releases, whether obtained through Steam or the CD version. This guarantees a seamless experience, regardless of the game edition you're using.
+On the Steam build wrapped by the DRM stub (`.bind` section) that bit cannot be applied reliably, so
+the tool instead writes the bundled DRM-free executable (`em4s.st`, embedded in the program) and
+enables the same flag on it. Everything else is identical to the normal patch.
 
-## Usage / Guide
-For a comprehensive and detailed guide, click [here](https://raw.githubusercontent.com/annabelsandford/em4_mem_patch/main/guide-english.txt)!
+Before writing, it checks the file is a 32-bit x86 Windows executable and a known build (see below;
+`--force` skips the second check). Then it renames your original to `<exe>.bak` without touching it,
+and writes the patched copy under the original name. Restoring renames `.bak` back. If a `.bak`
+already exists it is left alone, because it is the oldest original.
 
-1. Download the latest release of EM4 Mem Patcher from the [Releases](https://github.com/annabelsandford/em4_mem_patch/releases) page.
-2. Extract the downloaded archive to a convenient location on your System. (EM4P.exe, readme.txt, DLL's)
-3. Launch the EM4 Mem Patcher executable (EM4P.exe)
-4. Select your Emergency 4 executable file (e.g., `em4.exe` or `Em4Deluxe.exe`)
-6. Choose whether you are using Steam and your exact Game Version.
-7. Launch Emergency 4 and enjoy a more stable and enjoyable gameplay experience.
+It also repairs executables damaged by the old `mempatch.c` from earlier versions of this
+repository, which wrote 3 GB into the wrong header field (`Win32VersionValue`). That can stop Windows
+from loading the game.
 
-Be aware that the EM4 Mem Patcher automatically creates a backup of your Emergency 4 executable file within the same folder, named "em4_backup.exe".
-**It is strongly advised that users independently create their own backups of their em4.exe**. This ensures that you have an additional safeguard and a secure restore point in the event of any unexpected issues that may arise during the patching process.
+### What it does not do
 
-## Compatibility
-- All versions of EM4 / 911:FR are 100% compatible. Thanks to all contributors!
+- It does not fix crashes that have nothing to do with memory (script bugs, broken mods, drivers).
+- It does not help on 32-bit Windows.
+- Apart from the DRM-free executable embedded for the Steam DRM build, it ships no game files.
+  Earlier releases restored the game by copying in full game executables; this tool edits *your*
+  file and restores *your* backup.
 
-## Troubleshooting
-- **Deluxe is missing**: Use the automatic repair function of the EM4 Mem Patcher to fix that.
-- **"XXXXX.dll is missing" error**: This error means that the game cannot access a Library needed to start the game. This usually means that your particular Version of EM4 is not supported. Do not open an issue, you are simply not compatible. I cannot help you.
-- **The game crashes**: Check both `em4.exe` and `Em4Deluxe.exe`, as both are modified by the tool. Try starting the game with both executables. If you do not have two executables, that's okay and to be expected as well depending on your setup. Start the game as administrator and enable Windows XP SP3 compatibility mode. If it still doesn't help, please [contact me here for more assistance](https://github.com/annabelsandford/). There is a chance your specific setup does not support the changes made to the executables.
-- **The EM4P.exe doesn't start**: You need the .NET Framework to run EM4 Mem Patcher. Please make sure that's installed.
-- **The EM4P.exe crashes**: If .NET Framework is installed and the EM4P.exe starts (but then crashes), please make sure to run EM4P.exe as an administrator. If that doesn't help, make sure you're on Windows 7 or newer. Windows XP / Vista aren't necessarily supported (untested). If all of that doesn't help, check if you're on a 64 Bit System. Most people do not realize that this tool won't start (or even help you if you manage to run it) when run on a 32 Bit System.
-- **The patching process fails**: Check the Console within the EM4 Mem Patcher (bottom right). Usually that should give you a clear error and help you figuring out what the problem is. Most of the time that problem is a read/write issue, means the directory where your EM4.exe, or the EM4.exe itself, is write-locked and cannot be edited. Usually, running the EM4P.exe as an administrator should help. If not, you need to figure out your Windows User settings and make sure you have the rights to run a tool like this.
+### Supported builds
 
-## Contributing
+| Build | PE timestamp | Size |
+|---|---|---|
+| EMERGENCY 4 Deluxe (Steam, 2010-02-19) | `0x4B7E5215` | 7 080 080 |
+| EMERGENCY 4 Deluxe (Steam, no DRM stub, 2010-02-19) | `0x4B7E5215` | 6 938 624 |
+| EMERGENCY 4 (retail, 2007-10-11) | `0x470E1F7D` | 6 930 432 |
+| 911: First Responders (retail, 2006-12-04) | `0x457425FD` | 6 930 432 |
 
-Contributions to EM4 Mem Patcher are welcome! If you encounter any bugs, have suggestions, or would like to contribute to the project, please open an issue or submit a pull request. For major changes, it is recommended to discuss them first in an issue to ensure they align with the project's goals.
+Builds are identified by header timestamp and file size, which the patch does not change. If yours is
+missing, run `em4p check <exe>` on an **untouched** copy and open an issue with the output and where
+the game came from.
 
-## License
+The Steam executable is wrapped by Steam's DRM stub (`.bind` section). The patch only touches
+the outer header, which is what Windows reads. If Steam updates the game or you run *Verify integrity of
+game files*, the original executable comes back and you need to patch again.
 
-EM4 Mem Patcher is licensed under the [BSD 3-Clause License](https://opensource.org/licenses/BSD-3-Clause). Feel free to use, modify, and distribute the patcher in accordance with the terms of the license.
+### Usage
+
+**Graphical:** run `em4p-gui.exe`, pick `em4.exe` / `Em4Deluxe.exe` (not the ModInstaller), read the
+summary and confirm. Run it again on a patched exe to undo.
+
+**Command line:**
+
+```
+em4p check   "C:\...\EMERGENCY 4 Deluxe\Em4.exe"    show build, state, backup
+em4p patch   "...\Em4.exe"                          Em4.exe -> Em4.exe.bak, write patched Em4.exe
+em4p restore "...\Em4.exe"                          Em4.exe.bak -> Em4.exe
+em4p builds                                         list known builds
+```
+
+If you get *access denied*, close the game. If the game is under `Program Files`, run the tool as administrator.
+
+### Building
+
+You need MinGW-w64 (e.g. [WinLibs](https://winlibs.com/) or MSYS2):
+
+```
+mingw32-make          # -> build/em4p.exe, build/em4p-gui.exe
+```
+
+Plain C11 plus Win32. No other dependencies.
+
+### Files kept from upstream
+
+`EM4P.exe` (the old .NET patcher, v2.1.0), `mempatch.c` and the `*.st` files are still in the
+repository from the upstream project. `em4s.st` is embedded as a resource and used to replace the
+Steam DRM build; the other `*.st` files are not used. They are complete game executables, they are not
+open source, and they are pending removal.
+
+### License
+
+BSD 3-Clause, see [LICENSE](LICENSE). Original project © Sabrina Annabel Sandford.

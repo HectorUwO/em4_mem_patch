@@ -1,0 +1,33 @@
+#include <winver.h>
+#include "resource.h"
+
+1 24 "em4p.manifest"
+
+/* 32-bit borderless dinput8.dll, built first into build/ (see Makefile). */
+IDR_BORDERLESS_DLL RCDATA "dinput8.dll"
+
+/* DRM-free EMERGENCY 4 Deluxe executable, used in place of the Steam DRM build. */
+IDR_EM4S_EXE RCDATA "em4s.st"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "EM4 Memory Patcher (large address aware switch for EMERGENCY 4)"
+      VALUE "ProductName", "EM4 Memory Patcher"
+      VALUE "FileVersion", "3.0.0-dev"
+      VALUE "ProductVersion", "3.0.0-dev"
+      VALUE "LegalCopyright", "BSD-3-Clause. See LICENSE."
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

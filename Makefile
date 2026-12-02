@@ -27,7 +27,7 @@ CXXFLAGS += -std=c++17 -Ithird_party/imgui -DIMGUI_DISABLE_DEMO_WINDOWS
 LDFLAGS  += -static -s
 
 BUILD  := build
-CORE   := pe em4build fileio patcher borderless win
+CORE   := pe em4build fileio patcher borderless movies win
 IMGUI  := imgui imgui_draw imgui_tables imgui_widgets imgui_demo imgui_impl_win32 imgui_impl_dx11
 
 CORE_O  := $(CORE:%=$(BUILD)/%.o)

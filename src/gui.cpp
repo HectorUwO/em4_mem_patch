@@ -18,6 +18,7 @@
 
 extern "C" {
 #include "borderless.h"
+#include "movies.h"
 #include "patcher.h"
 #include "win.h"
 }
@@ -154,10 +155,22 @@ struct App {
     std::string load_error;
     bool force = false;        // allow unknown builds
     bool want_laa = true;
-    bl_state borderless = BL_NOT_INSTALLED;
+    dll_features dll = {};       // our dinput8.dll and its em4p.ini options
     bool want_borderless = false;
+    int wasd = -1;               // keys.xml: 1 on, 0 off, -1 not found
+    bool want_wasd = false;      // W/A/S/D in keys.xml
+    bool want_qe = false;        // Q/E rotation in the DLL (experimental)
+    bool want_inertia = false;   // camera inertia in the DLL (experimental)
+    bool want_speed = false;     // camera speed by zoom in the DLL (experimental)
+    bool want_angle = false;     // angle unlocker (em4.cfg)
+    int cam_inertia = EM4P_CAM_INERTIA_MS, cam_near = EM4P_CAM_SPEED_NEAR, cam_far = EM4P_CAM_SPEED_FAR;
+    int pitch_min = EM4P_PITCH_MIN_GAME, pitch_max = EM4P_PITCH_MAX_GAME; // degrees in em4.cfg now
+    int want_pitch_min = EM4P_PITCH_MIN_GAME, want_pitch_max = EM4P_PITCH_MAX_GAME;
+    movies_state movies = MOVIES_NONE;
+    bool want_skip_movies = false;
     char cfg_res[64] = "";     // r_xres x r_yres from em4.cfg, for display
-    bool cfg_windowed = false; // em4.cfg has r_fullscreen 0
+    int cfg_w = 0, cfg_h = 0;  // resolution in em4.cfg (0 = no em4.cfg)
+    int sel_w = 0, sel_h = 0;  // resolution chosen in the combo
     std::vector<LogLine> log;
     bool scroll_log = false;
 
@@ -179,14 +192,36 @@ struct App {
         loaded = path[0] && em4p_inspect(path, &report, msg, sizeof(msg)) == EM4P_OK;
         load_error = (loaded || !path[0]) ? "" : msg;
         force = false;
-        borderless = loaded ? em4p_borderless_state(path) : BL_NOT_INSTALLED;
-        want_borderless = borderless == BL_INSTALLED;
-        char x[16], y[16], fs[8];
-        cfg_windowed = loaded && em4p_cfg_get(path, "r_fullscreen", fs, sizeof(fs)) && fs[0] == '0';
-        if (loaded && em4p_cfg_get(path, "r_xres", x, sizeof(x)) && em4p_cfg_get(path, "r_yres", y, sizeof(y)))
-            snprintf(cfg_res, sizeof(cfg_res), "%sx%s %s", x, y, cfg_windowed ? "windowed" : "fullscreen");
-        else
-            snprintf(cfg_res, sizeof(cfg_res), "em4.cfg not found");
+        dll = {};
+        if (loaded)
+            em4p_dll_features(path, &dll);
+        want_borderless = dll.installed && dll.borderless;
+        wasd = loaded ? em4p_wasd_state(path) : -1;
+        want_wasd = wasd == 1;
+        want_qe = dll.installed && dll.qe_rotate;
+        want_inertia = dll.installed && dll.camera_inertia;
+        want_speed = dll.installed && dll.camera_speed;
+        cam_inertia = dll.camera_inertia_ms;
+        cam_near = dll.camera_speed_near;
+        cam_far = dll.camera_speed_far;
+        if (loaded)
+            em4p_get_pitch_limits(path, &pitch_min, &pitch_max);
+        want_pitch_min = pitch_min;
+        want_pitch_max = pitch_max;
+        want_angle = pitch_min != EM4P_PITCH_MIN_GAME || pitch_max != EM4P_PITCH_MAX_GAME;
+        movies = loaded ? em4p_movies_state(path) : MOVIES_NONE;
+        want_skip_movies = movies == MOVIES_SKIPPED;
+        char x[16], y[16];
+        cfg_w = cfg_h = 0;
+        if (loaded && em4p_cfg_get(path, "r_xres", x, sizeof(x)) && em4p_cfg_get(path, "r_yres", y, sizeof(y))) {
+            cfg_w = atoi(x);
+            cfg_h = atoi(y);
+            snprintf(cfg_res, sizeof(cfg_res), "%dx%d", cfg_w, cfg_h);
+        } else {
+            snprintf(cfg_res, sizeof(cfg_res), "em4.cfg not found (start the game once)");
+        }
+        sel_w = cfg_w;
+        sel_h = cfg_h;
     }
 };
 
@@ -194,6 +229,61 @@ static App g_app;
 static std::string g_dropped;
 
 // --------------------------------------------------------------------- draw
+
+static const ImVec4 COL_GREEN(0.45f, 0.85f, 0.45f, 1), COL_YELLOW(0.95f, 0.80f, 0.35f, 1),
+    COL_RED(0.95f, 0.45f, 0.40f, 1), COL_DIM(0.60f, 0.60f, 0.65f, 1);
+
+// Text at the right edge of the current line.
+static void right_text(ImVec4 color, const char *text)
+{
+    ImGui::SameLine();
+    float w = ImGui::CalcTextSize(text).x;
+    float avail = ImGui::GetContentRegionAvail().x;
+    if (avail > w)
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - w);
+    ImGui::TextColored(color, "%s", text);
+}
+
+// "(?)" that shows `text` on hover.
+static void help(const char *text)
+{
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::BeginItemTooltip()) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28);
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+/*
+ * One patch: checkbox, optional [experimental] tag, help and, on the right,
+ * its state in the game: on / off, "pending" if Apply would change it, or
+ * `note` when it cannot be used.
+ */
+static void feature(const char *label, bool *want, bool loaded, bool applied, bool pending, const char *tip,
+                    bool experimental = false, bool usable = true, const char *note = nullptr)
+{
+    ImGui::BeginDisabled(!usable);
+    ImGui::Checkbox(label, want);
+    ImGui::EndDisabled();
+    if (experimental) {
+        ImGui::SameLine();
+        ImGui::TextColored(COL_YELLOW, "[experimental]");
+    }
+    help(tip);
+    if (!loaded)
+        return;
+    if (!usable && note)
+        right_text(COL_DIM, note);
+    else if (pending)
+        right_text(COL_YELLOW, "pending");
+    else if (applied)
+        right_text(COL_GREEN, "on");
+    else
+        right_text(COL_DIM, "off");
+}
 
 static void row(const char *label, const char *value, ImVec4 color = ImVec4(0, 0, 0, 0))
 {
@@ -210,7 +300,7 @@ static void row(const char *label, const char *value, ImVec4 color = ImVec4(0, 0
 static void draw(HWND hwnd)
 {
     App &a = g_app;
-    const ImVec4 green(0.45f, 0.85f, 0.45f, 1), yellow(0.95f, 0.80f, 0.35f, 1), red(0.95f, 0.45f, 0.40f, 1);
+    const ImGuiStyle &st = ImGui::GetStyle();
 
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -219,8 +309,7 @@ static void draw(HWND hwnd)
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    // Executable
-    ImGui::SeparatorText("Executable");
+    // ------------------------------------------------------------ executable
     if (!g_installs.empty()) {
         const char *preview = "Choose an installed game...";
         for (auto &in : g_installs)
@@ -237,8 +326,8 @@ static void draw(HWND hwnd)
             ImGui::EndCombo();
         }
     }
-    float browse_w = ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2;
-    ImGui::SetNextItemWidth(-browse_w - ImGui::GetStyle().ItemSpacing.x);
+    float browse_w = ImGui::CalcTextSize("Browse...").x + st.FramePadding.x * 2;
+    ImGui::SetNextItemWidth(-browse_w - st.ItemSpacing.x);
     if (ImGui::InputTextWithHint("##path", "Pick or drop em4.exe here", a.path, sizeof(a.path),
                                  ImGuiInputTextFlags_EnterReturnsTrue))
         a.reload();
@@ -247,136 +336,336 @@ static void draw(HWND hwnd)
     if (ImGui::Button("Browse...") && pick_exe(hwnd, picked))
         a.load(picked);
 
-    // Status
-    ImGui::SeparatorText("Status");
+    // ---------------------------------------------------------- status line
+    const em4p_report &r = a.report;
+    char buf[256];
     if (!a.loaded) {
         if (a.load_error.empty())
             ImGui::TextDisabled("No executable selected.");
         else
-            ImGui::TextColored(red, "%s", a.load_error.c_str());
-    } else if (ImGui::BeginTable("status", 2, ImGuiTableFlags_SizingFixedFit)) {
-        const em4p_report &r = a.report;
-        char buf[256];
+            ImGui::TextColored(COL_RED, "%s", a.load_error.c_str());
+    } else {
         if (r.build)
-            row("Build", r.build->name, green);
-        else {
-            snprintf(buf, sizeof(buf), "Unknown (timestamp 0x%08X, %zu bytes)", (unsigned)r.pe.timestamp,
-                     r.file_size);
-            row("Build", buf, yellow);
+            ImGui::TextColored(COL_GREEN, "%s", r.build->name);
+        else
+            ImGui::TextColored(COL_YELLOW, "Unknown build (timestamp 0x%08X, %zu bytes)", (unsigned)r.pe.timestamp,
+                               r.file_size);
+        if (ImGui::TreeNode("Details")) {
+            if (ImGui::BeginTable("status", 2, ImGuiTableFlags_SizingFixedFit)) {
+                row("Steam DRM stub", r.steamstub ? "yes (.bind section)" : "no");
+                row("Memory", r.laa ? "up to 4 GB (large address aware)" : "2 GB (not patched)",
+                    r.laa ? COL_GREEN : COL_YELLOW);
+                if (r.win32_version_bad) {
+                    snprintf(buf, sizeof(buf), "Win32VersionValue = 0x%08X, damaged by the old mempatch.c",
+                             (unsigned)r.pe.win32_version_value);
+                    row("Header", buf, COL_RED);
+                }
+                row("Checksum", !r.checksum_set ? "not used" : r.checksum_valid ? "valid" : "INVALID",
+                    r.checksum_set && !r.checksum_valid ? COL_RED : ImVec4(0, 0, 0, 0));
+                row("Resolution (em4.cfg)", a.cfg_res);
+                row("Backup", r.backup_exists ? r.backup_path : "none");
+                ImGui::EndTable();
+            }
+            ImGui::TreePop();
         }
-        row("Steam DRM stub", r.steamstub ? "yes (.bind section)" : "no");
-        row("Memory", r.laa ? "up to 4 GB (large address aware)" : "2 GB (not patched)", r.laa ? green : yellow);
-        if (r.win32_version_bad) {
-            snprintf(buf, sizeof(buf), "Win32VersionValue = 0x%08X, damaged by the old mempatch.c",
-                     (unsigned)r.pe.win32_version_value);
-            row("Header", buf, red);
-        }
-        row("Checksum", !r.checksum_set ? "not used" : r.checksum_valid ? "valid" : "INVALID",
-            r.checksum_set && !r.checksum_valid ? red : ImVec4(0, 0, 0, 0));
-        row("Display (em4.cfg)", a.cfg_res);
-        snprintf(buf, sizeof(buf), "%s", r.backup_exists ? "present" : "none");
-        row("Backup", buf);
-        if (r.backup_exists) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", r.backup_path);
-        }
-        ImGui::EndTable();
     }
 
-    // Patches
-    ImGui::SeparatorText("Patches");
-    ImGui::BeginDisabled(!a.loaded);
-    ImGui::Checkbox("Large address aware (up to 4 GB on 64-bit Windows)", &a.want_laa);
-    if (a.loaded) {
-        ImGui::SameLine();
-        if (a.report.laa)
-            ImGui::TextColored(green, "applied");
-        else
-            ImGui::TextDisabled("not applied");
-    }
+    // ------------------------------------------- what Apply would change
     int sw = 0, sh = 0;
     em4p_screen_size(&sw, &sh);
-    char bl_label[128];
-    snprintf(bl_label, sizeof(bl_label), "Borderless window at %dx%d (stable Alt+Tab)", sw, sh);
-    ImGui::BeginDisabled(a.borderless == BL_FOREIGN);
-    ImGui::Checkbox(bl_label, &a.want_borderless);
-    ImGui::EndDisabled();
-    if (a.loaded) {
-        ImGui::SameLine();
-        if (a.borderless == BL_INSTALLED && !a.cfg_windowed)
-            ImGui::TextColored(yellow, "em4.cfg was set back to fullscreen; Apply fixes it");
-        else if (a.borderless == BL_INSTALLED)
-            ImGui::TextColored(green, "applied");
-        else if (a.borderless == BL_FOREIGN)
-            ImGui::TextColored(yellow, "another dinput8.dll is installed");
-        else
-            ImGui::TextDisabled("not applied");
+    bool laa_todo = a.loaded && a.want_laa && (!r.laa || r.win32_version_bad) && (r.build || a.force);
+    bool have_bl = a.dll.installed && a.dll.borderless;
+    bool have_qe = a.dll.installed && a.dll.qe_rotate;
+    bool have_inertia = a.dll.installed && a.dll.camera_inertia;
+    bool have_speed = a.dll.installed && a.dll.camera_speed;
+    bool inertia_changed = a.want_inertia && a.cam_inertia != a.dll.camera_inertia_ms;
+    bool speed_changed =
+        a.want_speed && (a.cam_near != a.dll.camera_speed_near || a.cam_far != a.dll.camera_speed_far);
+    int pitch_min = a.want_angle ? a.want_pitch_min : EM4P_PITCH_MIN_GAME; // unticked = the game's own
+    int pitch_max = a.want_angle ? a.want_pitch_max : EM4P_PITCH_MAX_GAME;
+    bool want_fix = pitch_min < EM4P_PITCH_MIN_GAME; // flatter than the game: the DLL keeps the pivot close
+    bool have_fix = a.dll.installed && a.dll.angle_fix;
+    bool have_angle = a.pitch_min != EM4P_PITCH_MIN_GAME || a.pitch_max != EM4P_PITCH_MAX_GAME;
+    bool pitch_todo = a.loaded && a.cfg_w && (pitch_min != a.pitch_min || pitch_max != a.pitch_max);
+    bool dll_ok = a.loaded && !a.dll.foreign;
+    bool bl_todo = dll_ok && (a.want_borderless != have_bl || a.want_qe != have_qe ||
+                              a.want_inertia != have_inertia || a.want_speed != have_speed || inertia_changed ||
+                              speed_changed || want_fix != have_fix);
+    bool wasd_todo = a.loaded && a.wasd >= 0 && a.want_wasd != (a.wasd == 1);
+    bool res_todo = a.loaded && a.cfg_w && (a.sel_w != a.cfg_w || a.sel_h != a.cfg_h);
+    bool mv_todo = a.loaded && a.movies != MOVIES_NONE && a.want_skip_movies != (a.movies == MOVIES_SKIPPED);
+
+    // ------------------------------------------------------------------ tabs
+    // The footer (Apply, last message) stays at the bottom; the tabs scroll.
+    float footer_h = ImGui::GetFrameHeightWithSpacing() * 2 + st.ItemSpacing.y * 2;
+    ImGui::BeginDisabled(!a.loaded);
+    if (ImGui::BeginTabBar("tabs")) {
+        const char *no_dll = a.dll.foreign ? "another dinput8.dll" : nullptr;
+
+        if (ImGui::BeginTabItem("Game")) {
+            ImGui::BeginChild("game", ImVec2(0, -footer_h));
+            ImGui::Spacing();
+            feature("Large address aware (up to 4 GB)", &a.want_laa, a.loaded, r.laa && !r.win32_version_bad,
+                    laa_todo,
+                    "Lets the game use up to 4 GB of memory on 64-bit Windows instead of 2 GB, so big maps and "
+                    "mods crash less. Changes Em4.exe; the original is kept as a backup.",
+                    false, true);
+            feature("Borderless window", &a.want_borderless, a.loaded, have_bl,
+                    dll_ok && a.want_borderless != have_bl,
+                    "Runs the game in a window without borders that covers the screen, so Alt+Tab is instant "
+                    "and the game keeps running behind other windows. Adds dinput8.dll next to the game.",
+                    false, !a.dll.foreign, no_dll);
+            feature("Skip startup movies", &a.want_skip_movies, a.loaded, a.movies == MOVIES_SKIPPED, mv_todo,
+                    "Skips the intro and logo movies when the game starts. The menu background and mission "
+                    "videos still play.",
+                    false, a.movies != MOVIES_NONE, "no movies found");
+
+            // Resolution: native first, then the usual sizes this monitor supports.
+            ImGui::Spacing();
+            ImGui::BeginDisabled(a.cfg_w == 0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Resolution");
+            ImGui::SameLine();
+            static const int COMMON[][2] = {{3840, 2160}, {2560, 1440}, {1920, 1200}, {1920, 1080}, {1680, 1050},
+                                            {1600, 900},  {1440, 900},  {1366, 768},  {1280, 1024}, {1280, 800},
+                                            {1280, 720},  {1024, 768},  {800, 600}};
+            std::vector<std::pair<int, int>> modes;
+            modes.push_back({sw, sh});
+            for (auto &m : COMMON)
+                if ((m[0] != sw || m[1] != sh) && em4p_mode_supported(m[0], m[1]))
+                    modes.push_back({m[0], m[1]});
+            bool listed = false;
+            for (auto &m : modes)
+                listed = listed || (m.first == a.cfg_w && m.second == a.cfg_h);
+            if (a.cfg_w && !listed)
+                modes.push_back({a.cfg_w, a.cfg_h}); // whatever em4.cfg has now
+            auto label = [&](int w, int h) {
+                char b[48];
+                snprintf(b, sizeof(b), "%dx%d%s", w, h, (w == sw && h == sh) ? " (native)" : "");
+                return std::string(b);
+            };
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+            if (ImGui::BeginCombo("##res", a.cfg_w ? label(a.sel_w, a.sel_h).c_str() : "-")) {
+                for (auto &m : modes) {
+                    bool sel = m.first == a.sel_w && m.second == a.sel_h;
+                    if (ImGui::Selectable(label(m.first, m.second).c_str(), sel)) {
+                        a.sel_w = m.first;
+                        a.sel_h = m.second;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+            help("Written to em4.cfg. Changing the resolution or display options in the game's own menu, or "
+                 "editing em4.cfg by hand, might undo this: open EM4P and press Apply again.");
+            if (a.loaded) {
+                if (a.cfg_w == 0)
+                    right_text(COL_DIM, "start the game once");
+                else if (res_todo)
+                    right_text(COL_YELLOW, "pending");
+                else
+                    right_text(COL_GREEN, a.cfg_res);
+            }
+            if (a.want_borderless && a.cfg_w && (a.sel_w != sw || a.sel_h != sh))
+                ImGui::TextColored(COL_YELLOW, "Borderless works best at the native resolution: other sizes "
+                                               "switch the display mode.");
+
+
+            if (a.loaded && !r.build) {
+                ImGui::Spacing();
+                ImGui::Checkbox("Patch anyway: I am sure this is the game executable", &a.force);
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Camera")) {
+            ImGui::BeginChild("camera", ImVec2(0, -footer_h));
+            ImGui::Spacing();
+            float w = ImGui::GetFontSize() * 14;
+            feature("WASD moves the camera", &a.want_wasd, a.loaded, a.wasd == 1, wasd_todo,
+                    "Adds W/A/S/D to keys.xml as camera keys. The arrow keys still work.", false, a.wasd >= 0,
+                    "keys.xml not found");
+            feature("Q/E rotate the camera", &a.want_qe, a.loaded, have_qe, dll_ok && a.want_qe != have_qe,
+                    "Hold Q or E to turn the camera left or right, like Alt + mouse. Uses dinput8.dll.", true,
+                    !a.dll.foreign, no_dll);
+
+            ImGui::SeparatorText("Movement");
+            feature("Inertia: starts and stops smoothly", &a.want_inertia, a.loaded, have_inertia,
+                    dll_ok && (a.want_inertia != have_inertia || inertia_changed),
+                    "The camera speeds up and slows down smoothly instead of stopping at once, with the mouse "
+                    "at the edge of the screen and with the keys. Uses dinput8.dll.",
+                    true, !a.dll.foreign, no_dll);
+            if (a.want_inertia) {
+                ImGui::Indent();
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##inertia", &a.cam_inertia, 0, 400, "%d ms");
+                ImGui::SameLine();
+                ImGui::TextDisabled("default 200, game 100, 0 = none");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Default##inertia"))
+                    a.cam_inertia = EM4P_CAM_INERTIA_MS;
+                ImGui::Unindent();
+            }
+            feature("Speed by zoom: slower close up, faster far away", &a.want_speed, a.loaded, have_speed,
+                    dll_ok && (a.want_speed != have_speed || speed_changed),
+                    "The camera moves slower when zoomed in and faster when zoomed out, with the mouse at the "
+                    "edge of the screen and with the keys. Uses dinput8.dll.",
+                    true, !a.dll.foreign, no_dll);
+            if (a.want_speed) {
+                ImGui::Indent();
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##near", &a.cam_near, 20, 100, "%d%%");
+                ImGui::SameLine();
+                ImGui::TextDisabled("zoomed in (default 30, game 100)");
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##far", &a.cam_far, 100, 300, "%d%%");
+                ImGui::SameLine();
+                ImGui::TextDisabled("zoomed out (default 150, game 100)");
+                if (ImGui::SmallButton("Defaults##speed")) {
+                    a.cam_near = EM4P_CAM_SPEED_NEAR;
+                    a.cam_far = EM4P_CAM_SPEED_FAR;
+                }
+                ImGui::Unindent();
+            }
+
+            ImGui::SeparatorText("Angle");
+            feature("Angle unlocker: tilt beyond the game's limits", &a.want_angle, a.loaded, have_angle,
+                    pitch_todo || (dll_ok && want_fix != have_fix),
+                    "Changes how far the camera can tilt, in degrees above the horizon (the game allows 47 to "
+                    "74). Written to em4.cfg; below 47 it also uses dinput8.dll.",
+                    true, a.cfg_w != 0, "start the game once");
+            if (a.want_angle) {
+                ImGui::Indent();
+                ImGui::TextDisabled("Lower than 30 deg is");
+                ImGui::SameLine(0, 4);
+                ImGui::TextColored(COL_RED, "unstable.");
+                ImGui::SameLine(0, 4);
+                ImGui::TextDisabled("Includes a patch so the camera stays playable");
+                ImGui::TextDisabled("around the edges of the map, which is also");
+                ImGui::SameLine(0, 4);
+                ImGui::TextColored(COL_RED, "unstable:");
+                ImGui::SameLine(0, 4);
+                ImGui::TextDisabled("it does not crash the game,");
+                ImGui::TextDisabled("but the camera does not feel good.");
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##flat", &a.want_pitch_min, 5, EM4P_PITCH_MIN_GAME, "%d deg");
+                ImGui::SameLine();
+                ImGui::TextDisabled("flattest (game 47)");
+                if (a.want_pitch_min < 30) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(COL_RED, "unstable");
+                }
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##top", &a.want_pitch_max, EM4P_PITCH_MAX_GAME, 90, "%d deg");
+                ImGui::SameLine();
+                ImGui::TextDisabled("most top-down (game 74)");
+                ImGui::Unindent();
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
+        snprintf(buf, sizeof(buf), "Log (%d)###log", (int)a.log.size());
+        if (ImGui::BeginTabItem(buf)) {
+            if (ImGui::BeginChild("log", ImVec2(0, -footer_h), ImGuiChildFlags_Borders)) {
+                for (const LogLine &l : a.log) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, l.error ? COL_RED : ImGui::GetStyleColorVec4(ImGuiCol_Text));
+                    ImGui::TextWrapped("%s", l.text.c_str());
+                    ImGui::PopStyleColor();
+                }
+                if (a.scroll_log) {
+                    ImGui::SetScrollHereY(1.0f);
+                    a.scroll_log = false;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
-    if (a.loaded && !a.report.build)
-        ImGui::Checkbox("Patch anyway: I am sure this is the game executable", &a.force);
     ImGui::EndDisabled();
 
-    // Actions: make the game match the checkboxes.
-    ImGui::Spacing();
-    bool laa_todo = a.loaded && a.want_laa && (!a.report.laa || a.report.win32_version_bad) &&
-                    (a.report.build || a.force);
-    bool bl_applied = a.borderless == BL_INSTALLED && a.cfg_windowed;
-    bool bl_todo = a.loaded && a.borderless != BL_FOREIGN &&
-                   (a.want_borderless ? !bl_applied : a.borderless == BL_INSTALLED);
-    ImGui::BeginDisabled(!laa_todo && !bl_todo);
-    if (ImGui::Button("Apply")) {
+    // ---------------------------------------------------------------- footer
+    ImGui::Separator();
+    int todo = laa_todo + bl_todo + wasd_todo + res_todo + mv_todo + pitch_todo;
+    ImGui::BeginDisabled(todo == 0);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.45f, 0.75f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.53f, 0.86f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.38f, 0.66f, 1));
+    if (todo)
+        snprintf(buf, sizeof(buf), "Apply (%d)###apply", todo);
+    else
+        snprintf(buf, sizeof(buf), "Apply###apply");
+    bool apply = ImGui::Button(buf, ImVec2(ImGui::GetFontSize() * 7, 0));
+    ImGui::PopStyleColor(3);
+    ImGui::EndDisabled();
+    if (apply) {
         char msg[2048];
-        em4p_result r;
+        em4p_result res;
         if (laa_todo) {
-            r = em4p_patch(a.path, a.force ? EM4P_FLAG_FORCE : 0, msg, sizeof(msg));
-            a.add_log(msg, r != EM4P_OK && r != EM4P_NOTHING_TO_DO);
+            res = em4p_patch(a.path, a.force ? EM4P_FLAG_FORCE : 0, msg, sizeof(msg));
+            a.add_log(msg, res != EM4P_OK && res != EM4P_NOTHING_TO_DO);
+        }
+        if (wasd_todo) {
+            res = em4p_wasd_apply(a.path, a.want_wasd, msg, sizeof(msg));
+            a.add_log(msg, res != EM4P_OK && res != EM4P_NOTHING_TO_DO);
         }
         if (bl_todo) {
             const uint8_t *dll;
             size_t n;
-            if (!a.want_borderless)
-                r = em4p_borderless_remove(a.path, msg, sizeof(msg));
-            else if (em4p_embedded_dll(&dll, &n))
-                r = em4p_borderless_install(a.path, dll, n, sw, sh, msg, sizeof(msg));
-            else {
-                r = EM4P_ERR_IO;
-                snprintf(msg, sizeof(msg), "The borderless DLL is missing from this build of em4p.");
+            if (em4p_embedded_dll(&dll, &n)) {
+                dll_features want = a.dll;
+                want.borderless = a.want_borderless;
+                want.qe_rotate = a.want_qe;
+                want.camera_inertia = a.want_inertia;
+                want.camera_speed = a.want_speed;
+                want.angle_fix = want_fix;
+                want.camera_inertia_ms = a.cam_inertia;
+                want.camera_speed_near = a.cam_near;
+                want.camera_speed_far = a.cam_far;
+                res = em4p_dll_apply(a.path, dll, n, &want, msg, sizeof(msg));
+            } else {
+                res = EM4P_ERR_IO;
+                snprintf(msg, sizeof(msg), "The DLL is missing from this build of em4p.");
             }
-            a.add_log(msg, r != EM4P_OK && r != EM4P_NOTHING_TO_DO);
+            a.add_log(msg, res != EM4P_OK && res != EM4P_NOTHING_TO_DO);
+        }
+        if (mv_todo) {
+            res = a.want_skip_movies ? em4p_movies_skip(a.path, msg, sizeof(msg))
+                                     : em4p_movies_restore(a.path, msg, sizeof(msg));
+            a.add_log(msg, res != EM4P_OK && res != EM4P_NOTHING_TO_DO);
+        }
+        if (pitch_todo) {
+            res = em4p_set_pitch_limits(a.path, pitch_min, pitch_max, msg, sizeof(msg));
+            a.add_log(msg, res != EM4P_OK);
+        }
+        if (res_todo) {
+            res = em4p_set_resolution(a.path, a.sel_w, a.sel_h, msg, sizeof(msg));
+            a.add_log(msg, res != EM4P_OK);
         }
         a.reload();
     }
-    ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(!(a.loaded && a.report.backup_exists));
+    ImGui::BeginDisabled(!(a.loaded && r.backup_exists));
     if (ImGui::Button("Restore original")) {
         char msg[2048];
-        em4p_result r = em4p_restore(a.path, msg, sizeof(msg));
-        a.add_log(msg, r != EM4P_OK && r != EM4P_NOTHING_TO_DO);
+        em4p_result res = em4p_restore(a.path, msg, sizeof(msg));
+        a.add_log(msg, res != EM4P_OK && res != EM4P_NOTHING_TO_DO);
         a.reload();
     }
     ImGui::EndDisabled();
-    if (a.loaded && !a.report.backup_exists && a.report.laa) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("(no backup; on Steam, \"Verify integrity of game files\" restores it)");
-    }
+    help("Puts back the original Em4.exe from the backup made by the memory patch. The other patches are "
+         "turned off with their checkboxes. Without a backup, Steam's \"Verify integrity of game files\" "
+         "restores the original.");
+    if (todo)
+        right_text(COL_YELLOW, "changes not applied yet");
 
-    // Log
-    ImGui::SeparatorText("Log");
-    if (ImGui::BeginChild("log", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-        for (const LogLine &l : a.log) {
-            ImGui::PushStyleColor(ImGuiCol_Text, l.error ? red : ImGui::GetStyleColorVec4(ImGuiCol_Text));
-            ImGui::TextWrapped("%s", l.text.c_str());
-            ImGui::PopStyleColor();
-        }
-        if (a.scroll_log) {
-            ImGui::SetScrollHereY(1.0f);
-            a.scroll_log = false;
-        }
-    }
-    ImGui::EndChild();
+    // Last message, full log in its tab.
+    if (a.log.empty())
+        ImGui::TextDisabled("Choose the patches, then press Apply. The game must be closed.");
+    else
+        ImGui::TextColored(a.log.back().error ? COL_RED : COL_DIM, "%s", a.log.back().text.c_str());
 
     ImGui::End();
 }
@@ -477,7 +766,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
                       nullptr};
     RegisterClassExW(&wc);
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"EM4 Memory Patcher " EM4P_VERSION_W, WS_OVERLAPPEDWINDOW,
-                              CW_USEDEFAULT, CW_USEDEFAULT, (int)(680 * scale), (int)(560 * scale), nullptr, nullptr,
+                              CW_USEDEFAULT, CW_USEDEFAULT, (int)(780 * scale), (int)(740 * scale), nullptr, nullptr,
                               inst, nullptr);
     if (!create_device(hwnd)) {
         release_device();
@@ -497,9 +786,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     ImGuiStyle &style = ImGui::GetStyle();
     ImGui::StyleColorsDark();
     style.FontSizeBase = 16.0f;
-    style.FrameRounding = 3.0f;
-    style.GrabRounding = 3.0f;
-    style.WindowPadding = ImVec2(12, 12);
+    style.FrameRounding = 5.0f;
+    style.GrabRounding = 5.0f;
+    style.ChildRounding = 5.0f;
+    style.PopupRounding = 5.0f;
+    style.TabRounding = 5.0f;
+    style.WindowPadding = ImVec2(14, 12);
+    style.FramePadding = ImVec2(8, 5);
+    style.ItemSpacing = ImVec2(8, 7);
+    style.Colors[ImGuiCol_CheckMark] = ImVec4(0.40f, 0.70f, 1.00f, 1);
+    style.Colors[ImGuiCol_SliderGrab] = ImVec4(0.30f, 0.58f, 0.92f, 1);
+    style.Colors[ImGuiCol_SliderGrabActive] = ImVec4(0.40f, 0.70f, 1.00f, 1);
     style.ScaleAllSizes(scale);
     style.FontScaleDpi = scale;
 

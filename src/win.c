@@ -37,3 +37,14 @@ int em4p_screen_size(int *width, int *height)
     *height = (int)dm.dmPelsHeight;
     return 1;
 }
+
+int em4p_mode_supported(int width, int height)
+{
+    DEVMODEW dm;
+    ZeroMemory(&dm, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(NULL, i, &dm); i++)
+        if ((int)dm.dmPelsWidth == width && (int)dm.dmPelsHeight == height && dm.dmBitsPerPel == 32)
+            return 1;
+    return 0;
+}

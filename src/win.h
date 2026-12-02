@@ -14,4 +14,7 @@ int em4p_embedded_em4s(const uint8_t **data, size_t *size);
 /* Current resolution of the primary monitor in real pixels (not DPI scaled). */
 int em4p_screen_size(int *width, int *height);
 
+/* 1 if the primary monitor supports this resolution at 32 bits per pixel. */
+int em4p_mode_supported(int width, int height);
+
 #endif

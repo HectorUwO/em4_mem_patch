@@ -33,12 +33,21 @@ typedef struct {
     int angle_fix;         /* keep the tilt pivot close (needed below the game's lowest angle) */
     int camera_speed_near; /* % speed fully zoomed in; default 30, game 100 */
     int camera_speed_far;  /* % speed fully zoomed out; default 150, game 100 */
+    int dynamic_lights;    /* sirens, headlights and lamps light their surroundings */
+    int lights_gain;       /* % intensity of those lights; default 105 */
+    int dynamic_sun;       /* sun and moon follow the game's clock */
+    int sun_strength;      /* % strength of their relief; default 60 */
+    int fps_fixes;         /* depth reads without waiting, no glFinish */
 } dll_features;
 
 /* Camera tuning defaults (tuned by the user on EM4 Deluxe Steam). */
 #define EM4P_CAM_INERTIA_MS 200
 #define EM4P_CAM_SPEED_NEAR 30
 #define EM4P_CAM_SPEED_FAR 150
+
+/* Lights defaults (tuned by the user on EM4 Deluxe Steam). */
+#define EM4P_LIGHTS_GAIN 105
+#define EM4P_SUN_STRENGTH 60
 
 void em4p_dll_features(const char *exe_path, dll_features *f);
 

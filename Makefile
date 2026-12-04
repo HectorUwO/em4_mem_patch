@@ -41,8 +41,8 @@ all: $(BUILD)/em4p.exe $(BUILD)/em4p-gui.exe
 $(BUILD) $(BUILD)/imgui:
 	mkdir -p $@
 
-$(DLL): src/borderless/dinput8.c src/borderless/dinput8.def | $(BUILD)
-	$(CC32) -std=c11 -O2 -Wall -Wextra -shared -s -static-libgcc -Wl,--kill-at,--enable-stdcall-fixup -o $@ $^
+$(DLL): src/borderless/dinput8.c src/borderless/dinput8.def src/borderless/lighting.c src/borderless/perf.c | $(BUILD)
+	$(CC32) -std=c11 -O2 -Wall -Wextra -shared -s -static-libgcc -Wl,--kill-at,--enable-stdcall-fixup -o $@ $(filter-out %lighting.c %perf.c,$^)
 
 $(BUILD)/%.o: src/%.c $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<

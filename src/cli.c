@@ -21,6 +21,9 @@ static void usage(FILE *f)
             "       em4p qe on|off <em4.exe>\n"
             "       em4p camtune <inertia_ms> <near%%> <far%%> <em4.exe>   |   em4p camtune off <em4.exe>\n"
             "       em4p angle <min_deg> <max_deg> <em4.exe>\n"
+            "       em4p lights on|off|<gain%%> <em4.exe>\n"
+            "       em4p sun on|off|<strength%%> <em4.exe>\n"
+            "       em4p fpsfix on|off <em4.exe>\n"
             "\n"
             "  check           show build, patch state and backup (default)\n"
             "  patch           rename the original to <exe>%s, write the patched exe\n"
@@ -42,6 +45,14 @@ static void usage(FILE *f)
             "  angle           [experimental] angle unlocker: camera tilt limits in\n"
             "                  degrees above the horizon (game 47 74; e.g. angle 30 89;\n"
             "                  below 47 is unstable)\n"
+            "  lights          dynamic lights: sirens, headlights and lamps light the\n"
+            "                  street (dinput8.dll; intensity default 105%%)\n"
+            "  sun             dynamic sun and moon that follow the game's clock\n"
+            "                  (dinput8.dll; strength default 60%%)\n"
+            "  fpsfix          [test] the game no longer waits for the graphics card when\n"
+            "                  it reads back the picture (dinput8.dll); little difference\n"
+            "                  in FPS\n"
+            "  lights, sun and fpsfix are minimal: they only change how the game draws\n"
             "  --force         also patch an executable that is not a known build\n",
             EM4P_VERSION, EM4P_BACKUP_SUFFIX, EM4P_BACKUP_SUFFIX);
 }
@@ -73,6 +84,16 @@ static int dll_command(const char *what, int on, const char *exe)
         f.camera_inertia = on;
     else if (!strcmp(what, "zoomspeed"))
         f.camera_speed = on;
+    else if (!strcmp(what, "lights")) {
+        f.dynamic_lights = on > 0;
+        if (on > 1)
+            f.lights_gain = on;
+    } else if (!strcmp(what, "sun")) {
+        f.dynamic_sun = on > 0;
+        if (on > 1)
+            f.sun_strength = on;
+    } else if (!strcmp(what, "fpsfix"))
+        f.fps_fixes = on;
     else
         f.camera_inertia = f.camera_speed = on;
     char msg[2048];
@@ -133,9 +154,11 @@ static int run(int argc, char **argv)
         char msg[2048];
 
         if ((!strcmp(what, "borderless") || !strcmp(what, "qe") || !strcmp(what, "camtune") ||
-             !strcmp(what, "inertia") || !strcmp(what, "zoomspeed")) &&
+             !strcmp(what, "inertia") || !strcmp(what, "zoomspeed") || !strcmp(what, "fpsfix")) &&
             (on || off))
             return dll_command(what, on, exe);
+        if ((!strcmp(what, "lights") || !strcmp(what, "sun")) && (on || off || atoi(arg) > 1))
+            return dll_command(what, on ? 1 : off ? 0 : atoi(arg), exe);
 
         if (!strcmp(what, "camera") && (on || off))
             return report(em4p_wasd_apply(exe, on, msg, sizeof(msg)), msg);

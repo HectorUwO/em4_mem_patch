@@ -164,6 +164,10 @@ struct App {
     bool want_speed = false;     // camera speed by zoom in the DLL (experimental)
     bool want_angle = false;     // angle unlocker (em4.cfg)
     int cam_inertia = EM4P_CAM_INERTIA_MS, cam_near = EM4P_CAM_SPEED_NEAR, cam_far = EM4P_CAM_SPEED_FAR;
+    bool want_lights = false;    // dynamic lights in the DLL
+    bool want_sun = false;       // dynamic sun and moon in the DLL
+    bool want_fps = false;       // FPS fixes in the DLL
+    int lights_gain = EM4P_LIGHTS_GAIN, sun_strength = EM4P_SUN_STRENGTH;
     int pitch_min = EM4P_PITCH_MIN_GAME, pitch_max = EM4P_PITCH_MAX_GAME; // degrees in em4.cfg now
     int want_pitch_min = EM4P_PITCH_MIN_GAME, want_pitch_max = EM4P_PITCH_MAX_GAME;
     movies_state movies = MOVIES_NONE;
@@ -204,6 +208,11 @@ struct App {
         cam_inertia = dll.camera_inertia_ms;
         cam_near = dll.camera_speed_near;
         cam_far = dll.camera_speed_far;
+        want_lights = dll.installed && dll.dynamic_lights;
+        want_sun = dll.installed && dll.dynamic_sun;
+        want_fps = dll.installed && dll.fps_fixes;
+        lights_gain = dll.lights_gain;
+        sun_strength = dll.sun_strength;
         if (loaded)
             em4p_get_pitch_limits(path, &pitch_min, &pitch_max);
         want_pitch_min = pitch_min;
@@ -385,12 +394,18 @@ static void draw(HWND hwnd)
     int pitch_max = a.want_angle ? a.want_pitch_max : EM4P_PITCH_MAX_GAME;
     bool want_fix = pitch_min < EM4P_PITCH_MIN_GAME; // flatter than the game: the DLL keeps the pivot close
     bool have_fix = a.dll.installed && a.dll.angle_fix;
+    bool have_lights = a.dll.installed && a.dll.dynamic_lights;
+    bool have_sun = a.dll.installed && a.dll.dynamic_sun;
+    bool have_fps = a.dll.installed && a.dll.fps_fixes;
+    bool gain_changed = a.want_lights && a.lights_gain != a.dll.lights_gain;
+    bool sun_changed = a.want_sun && a.sun_strength != a.dll.sun_strength;
     bool have_angle = a.pitch_min != EM4P_PITCH_MIN_GAME || a.pitch_max != EM4P_PITCH_MAX_GAME;
     bool pitch_todo = a.loaded && a.cfg_w && (pitch_min != a.pitch_min || pitch_max != a.pitch_max);
     bool dll_ok = a.loaded && !a.dll.foreign;
     bool bl_todo = dll_ok && (a.want_borderless != have_bl || a.want_qe != have_qe ||
                               a.want_inertia != have_inertia || a.want_speed != have_speed || inertia_changed ||
-                              speed_changed || want_fix != have_fix);
+                              speed_changed || want_fix != have_fix || a.want_lights != have_lights ||
+                              a.want_sun != have_sun || a.want_fps != have_fps || gain_changed || sun_changed);
     bool wasd_todo = a.loaded && a.wasd >= 0 && a.want_wasd != (a.wasd == 1);
     bool res_todo = a.loaded && a.cfg_w && (a.sel_w != a.cfg_w || a.sel_h != a.cfg_h);
     bool mv_todo = a.loaded && a.movies != MOVIES_NONE && a.want_skip_movies != (a.movies == MOVIES_SKIPPED);
@@ -566,6 +581,61 @@ static void draw(HWND hwnd)
             ImGui::EndTabItem();
         }
 
+        if (ImGui::BeginTabItem("Lights")) {
+            ImGui::BeginChild("lights", ImVec2(0, -footer_h));
+            ImGui::Spacing();
+            float w = ImGui::GetFontSize() * 14;
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextColored(COL_DIM, "Minimal patches: they only change how the game draws the scene. Maps, "
+                                        "mods and saves are not touched, and they cost very little FPS.");
+            ImGui::PopTextWrapPos();
+            ImGui::Spacing();
+            feature("Dynamic lights: sirens, headlights and lamps light the street", &a.want_lights, a.loaded,
+                    have_lights, dll_ok && (a.want_lights != have_lights || gain_changed),
+                    "The game's lights really light what is around them, also when the light itself is off "
+                    "screen, by day and by night. Uses dinput8.dll.",
+                    false, !a.dll.foreign, no_dll);
+            if (a.want_lights) {
+                ImGui::Indent();
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##gain", &a.lights_gain, 50, 200, "%d%%");
+                ImGui::SameLine();
+                ImGui::TextDisabled("intensity (default 105)");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Default##gain"))
+                    a.lights_gain = EM4P_LIGHTS_GAIN;
+                ImGui::Unindent();
+            }
+            feature("Dynamic sun and moon: follow the game's clock", &a.want_sun, a.loaded, have_sun,
+                    dll_ok && (a.want_sun != have_sun || sun_changed),
+                    "The sun rises in the morning, is highest at noon and sets in the evening, warm near the "
+                    "horizon and white at midday; at night a dim moon. Surfaces get more or less light by where "
+                    "they face. Uses dinput8.dll.",
+                    false, !a.dll.foreign, no_dll);
+            if (a.want_sun) {
+                ImGui::Indent();
+                ImGui::SetNextItemWidth(w);
+                ImGui::SliderInt("##sun", &a.sun_strength, 10, 100, "%d%%");
+                ImGui::SameLine();
+                ImGui::TextDisabled("strength (default 60)");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Default##sun"))
+                    a.sun_strength = EM4P_SUN_STRENGTH;
+                ImGui::Unindent();
+            }
+            feature("FPS fixes: no waiting for the graphics card", &a.want_fps, a.loaded, have_fps,
+                    dll_ok && a.want_fps != have_fps,
+                    "The game reads back small parts of the picture to see whether the sun and the light "
+                    "coronas are hidden, and each read makes it wait for the graphics card. Here the reads are "
+                    "made without waiting. This is a test: the difference in FPS is small. Uses dinput8.dll.",
+                    false, !a.dll.foreign, no_dll);
+            ImGui::Indent();
+            ImGui::TextColored(COL_YELLOW, "Test: little difference in FPS.");
+            ImGui::Unindent();
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+
         snprintf(buf, sizeof(buf), "Log (%d)###log", (int)a.log.size());
         if (ImGui::BeginTabItem(buf)) {
             if (ImGui::BeginChild("log", ImVec2(0, -footer_h), ImGuiChildFlags_Borders)) {
@@ -624,6 +694,11 @@ static void draw(HWND hwnd)
                 want.camera_inertia_ms = a.cam_inertia;
                 want.camera_speed_near = a.cam_near;
                 want.camera_speed_far = a.cam_far;
+                want.dynamic_lights = a.want_lights;
+                want.lights_gain = a.lights_gain;
+                want.dynamic_sun = a.want_sun;
+                want.sun_strength = a.sun_strength;
+                want.fps_fixes = a.want_fps;
                 res = em4p_dll_apply(a.path, dll, n, &want, msg, sizeof(msg));
             } else {
                 res = EM4P_ERR_IO;

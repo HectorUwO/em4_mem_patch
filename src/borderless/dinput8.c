@@ -57,7 +57,14 @@ static void cam_install(void);
 static void pivot_install(void);
 static void night_install(void);
 static void model_fix_install(void);
-static void unit_log_install(void);
+static void probe_install(void);
+static void dyn_install(void);
+static void perf_install(int have_clear_hook);
+static int g_opt_dyn, g_opt_dyn_gain, g_opt_dyn_radius; /* dynamic_lights*= in em4p.ini */
+static int g_opt_sun;     /* dynamic_sun= in em4p.ini; defined in lighting.c */
+static int g_opt_dyn_max; /* dynamic_lights_max=; lighting.c */
+static int g_opt_perf, g_opt_async_rb, g_opt_no_finish, g_opt_occlusion; /* perf.c */
+static int g_opt_probe; /* light_probe= in em4p.ini */
 static int g_opt_debug; /* debug= in em4p.ini */
 static void lights_install(void);
 static int g_opt_lights = 100; /* night_lights= in em4p.ini, % of the lights' brightness at night */
@@ -135,24 +142,43 @@ static BOOL WINAPI hook_ClipCursor(const RECT *r)
     return ClipCursor(r);
 }
 
-/* Point every import of `target` in module `base` at `repl`. */
-static void patch_module(BYTE *base, void *target, void *repl)
+/*
+ * Point the imports of `dll`!`name` in module `base` at `repl`: by name (the
+ * import's hint/name entry) or by address. By name matters when Windows has
+ * put a compatibility shim between the game and the DLL: the import then
+ * holds the shim's address, not the DLL's. Returns how many were patched.
+ */
+static int patch_module(BYTE *base, const char *dll, const char *name, void *target, void *repl)
 {
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
     IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress || !target)
-        return;
+    int n = 0;
+    if (!dir.VirtualAddress)
+        return 0;
     for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); d->Name; d++) {
+        int same_dll = lstrcmpiA((const char *)(base + d->Name), dll) == 0;
+        IMAGE_THUNK_DATA *names =
+            d->OriginalFirstThunk ? (IMAGE_THUNK_DATA *)(base + d->OriginalFirstThunk) : NULL;
         for (IMAGE_THUNK_DATA *t = (IMAGE_THUNK_DATA *)(base + d->FirstThunk); t->u1.Function; t++) {
-            if ((void *)t->u1.Function != target)
+            int hit = target && (void *)t->u1.Function == target;
+            if (!hit && same_dll && names) {
+                IMAGE_THUNK_DATA *o = names + (t - (IMAGE_THUNK_DATA *)(base + d->FirstThunk));
+                if (!IMAGE_SNAP_BY_ORDINAL(o->u1.Ordinal)) {
+                    IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME *)(base + o->u1.AddressOfData);
+                    hit = lstrcmpA((const char *)ibn->Name, name) == 0;
+                }
+            }
+            if (!hit || (void *)t->u1.Function == repl)
                 continue;
             DWORD old;
             if (VirtualProtect(&t->u1.Function, sizeof(t->u1.Function), PAGE_READWRITE, &old)) {
                 t->u1.Function = (DWORD_PTR)repl;
                 VirtualProtect(&t->u1.Function, sizeof(t->u1.Function), old, &old);
+                n++;
             }
         }
     }
+    return n;
 }
 
 /* Patch `dll`!`name` in Em4.exe and every DLL loaded from the game folder. */
@@ -169,11 +195,14 @@ static void hook_import(const char *dll, const char *name, void *repl)
         return;
     MODULEENTRY32 me;
     me.dwSize = sizeof(me);
+    int count = 0;
     for (BOOL ok = Module32First(snap, &me); ok; ok = Module32Next(snap, &me))
         if (me.hModule != g_self && CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, me.szExePath, (int)n, dir,
                                                    (int)n) == CSTR_EQUAL)
-            patch_module(me.modBaseAddr, target, repl);
+            count += patch_module(me.modBaseAddr, dll, name, target, repl);
     CloseHandle(snap);
+    if (lstrcmpiA(dll, "user32.dll") != 0)
+        dbg("hook %s!%s: %d imports", dll, name, count);
 }
 
 static void hook_everywhere(const char *name, void *repl) { hook_import("user32.dll", name, repl); }
@@ -275,12 +304,16 @@ static LRESULT CALLBACK cbt_proc(int code, WPARAM wp, LPARAM lp)
         if (g_opt_angle)
             pivot_install();
         model_fix_install(); /* a crash fix: always */
-        if (g_opt_debug)
-            unit_log_install();
         if (g_opt_night != 100)
             night_install();
-        if (g_opt_lights != 100 || g_opt_glow > 0)
+        if (g_opt_lights != 100 || (g_opt_glow > 0 && !g_opt_dyn))
             lights_install();
+        if (g_opt_dyn || (g_opt_glow <= 0 && !(g_opt_probe && g_opt_debug)))
+            dyn_install(); /* the draws are its: no night_glow, no probe; also perf.c's hooks */
+        else
+            perf_install(0); /* glow or probe hook the draws: only the frame-rate hooks */
+        if (!g_opt_dyn && g_opt_probe && g_opt_debug)
+            probe_install(); /* after the glow hooks: it hooks the draws of whatever they left */
         if (!g_opt_borderless) { /* only needed the window, for Q/E */
             UnhookWindowsHookEx(g_hook);
             g_hook = NULL;
@@ -1125,7 +1158,7 @@ static void lights_install(void)
     int cones = at[4] && at[5] && at[6];
     for (int i = 0; i < (cones ? 7 : 4); i++)
         patch_call(at[i] + (DWORD)SITES[i].at, SITES[i].len, SITES[i].fn);
-    if (g_opt_glow > 0)
+    if (g_opt_glow > 0 && !g_opt_dyn)
         glow_install();
     dbg("lights: x%d%% at night, game %x+%x, %d places", g_opt_lights, (int)g_lights_game, (int)g_lights_offset,
         cones ? 7 : 4);
@@ -1229,71 +1262,6 @@ static void model_fix_install(void)
         FlushInstructionCache(GetCurrentProcess(), b, 6);
     }
     dbg("model fix: triangle indices checked at %x", (int)at);
-}
-
-/* --------------------------------------------- debug: unit availability */
-
-/*
- * debug=1: log which mission numbers the game asks a unit's lists for
- * (0x64dd80 / 0x64ddc0 on Steam: unit->missioninfo(mission, freeplay_list)),
- * once per (mission, list), with whether the unit had an entry.
- */
-#define UNIT_INFO_CODE "56 33F6 807C240C00 74?? 8D442408 50 83C12C EB?? 8D542408 52 83C11C E8"
-DWORD g_unit_info_back[2];
-
-__attribute__((used)) void __cdecl em4p_unit_info(DWORD unit, DWORD mission, DWORD freeplay, DWORD ret)
-{
-    static DWORD seen[64];
-    static int n;
-    DWORD key = mission * 2 + (freeplay & 0xff ? 1 : 0);
-    for (int i = 0; i < n; i++)
-        if (seen[i] == key)
-            return;
-    if (n < 64)
-        seen[n++] = key;
-    dbg("unit lookup: mission %lu in the %s list (called from %lx, unit %lx)", mission,
-        freeplay & 0xff ? "freeplay" : "campaign", ret, unit);
-}
-
-void unit_info_a(void), unit_info_b(void);
-__asm__(".text\n"
-        "_unit_info_a: pushal\n push 32(%esp)\n push 44(%esp)\n push 44(%esp)\n push %ecx\n"
-        "  call _em4p_unit_info\n add $16,%esp\n popal\n"
-        "  push %esi\n xor %esi,%esi\n cmpb $0,0xc(%esp)\n jmp *_g_unit_info_back\n"
-        "_unit_info_b: pushal\n push 32(%esp)\n push 44(%esp)\n push 44(%esp)\n push %ecx\n"
-        "  call _em4p_unit_info\n add $16,%esp\n popal\n"
-        "  push %esi\n xor %esi,%esi\n cmpb $0,0xc(%esp)\n jmp *_g_unit_info_back+4\n");
-
-static void unit_log_install(void)
-{
-    BYTE *base = (BYTE *)GetModuleHandleA(NULL);
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
-    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    int found = 0;
-    for (int i = 0; i < nt->FileHeader.NumberOfSections && found < 2; i++) {
-        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE))
-            continue;
-        BYTE *p = base + sec[i].VirtualAddress, *end = p + sec[i].Misc.VirtualSize - 32;
-        for (; p < end && found < 2; p++)
-            if (p[0] == 0x56 && p[1] == 0x33 && p[2] == 0xF6 && p[3] == 0x80 && p[4] == 0x7C && p[5] == 0x24 &&
-                p[6] == 0x0C && p[7] == 0x00 && p[8] == 0x74 && p[10] == 0x8D && p[11] == 0x44 && p[14] == 0x50 &&
-                p[15] == 0x83 && p[16] == 0xC1 && p[17] == 0x2C) {
-                DWORD at = (DWORD)(DWORD_PTR)p;
-                g_unit_info_back[found] = at + 8;
-                DWORD prot;
-                if (VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &prot)) {
-                    p[0] = 0xE9;
-                    *(DWORD *)(p + 1) =
-                        (DWORD)(DWORD_PTR)(found ? unit_info_b : unit_info_a) - (at + 5);
-                    p[5] = p[6] = p[7] = 0x90;
-                    VirtualProtect(p, 8, prot, &prot);
-                    FlushInstructionCache(GetCurrentProcess(), p, 8);
-                }
-                dbg("unit lookup %d hooked at %x", found, (int)at);
-                found++;
-                p += 8;
-            }
-    }
 }
 
 static void cam_install(void)
@@ -1477,6 +1445,16 @@ static void read_options(void)
     g_opt_night = (int)GetPrivateProfileIntA("em4p", "night_light", 100, ini);
     g_opt_lights = (int)GetPrivateProfileIntA("em4p", "night_lights", 100, ini);
     g_opt_glow = (int)GetPrivateProfileIntA("em4p", "night_glow", 0, ini);
+    g_opt_probe = (int)GetPrivateProfileIntA("em4p", "light_probe", 0, ini);
+    g_opt_dyn = (int)GetPrivateProfileIntA("em4p", "dynamic_lights", 0, ini);
+    g_opt_dyn_gain = (int)GetPrivateProfileIntA("em4p", "dynamic_lights_gain", 105, ini);
+    g_opt_dyn_radius = (int)GetPrivateProfileIntA("em4p", "dynamic_lights_radius", 100, ini);
+    g_opt_sun = (int)GetPrivateProfileIntA("em4p", "dynamic_sun", g_opt_dyn ? 60 : 0, ini); /* came with the lights */
+    g_opt_dyn_max = (int)GetPrivateProfileIntA("em4p", "dynamic_lights_max", 24, ini);
+    g_opt_perf = (int)GetPrivateProfileIntA("em4p", "perf", 0, ini);
+    g_opt_async_rb = (int)GetPrivateProfileIntA("em4p", "async_readback", 0, ini);
+    g_opt_no_finish = (int)GetPrivateProfileIntA("em4p", "no_finish", 0, ini);
+    g_opt_occlusion = (int)GetPrivateProfileIntA("em4p", "occlusion_query", 0, ini);
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
@@ -1500,3 +1478,6 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
+#include "lighting.c"
+#include "perf.c"

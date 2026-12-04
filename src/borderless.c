@@ -235,6 +235,8 @@ static void dll_defaults(dll_features *f)
     f->camera_inertia_ms = EM4P_CAM_INERTIA_MS;
     f->camera_speed_near = EM4P_CAM_SPEED_NEAR;
     f->camera_speed_far = EM4P_CAM_SPEED_FAR;
+    f->lights_gain = EM4P_LIGHTS_GAIN;
+    f->sun_strength = EM4P_SUN_STRENGTH;
 }
 
 void em4p_dll_features(const char *exe_path, dll_features *f)
@@ -251,7 +253,7 @@ void em4p_dll_features(const char *exe_path, dll_features *f)
     char ini[EM4P_PATH_MAX];
     uint8_t *d = NULL;
     size_t n = 0;
-    char text[512] = "";
+    char text[4096] = "";
     if (sibling(exe_path, "em4p.ini", ini, sizeof(ini)) && fio_read(ini, &d, &n) == FIO_OK) {
         memcpy(text, d, n < sizeof(text) - 1 ? n : sizeof(text) - 1);
         free(d);
@@ -265,6 +267,31 @@ void em4p_dll_features(const char *exe_path, dll_features *f)
     f->camera_inertia_ms = ini_value(text, "camera_inertia_ms=", EM4P_CAM_INERTIA_MS);
     f->camera_speed_near = ini_value(text, "camera_speed_near=", EM4P_CAM_SPEED_NEAR);
     f->camera_speed_far = ini_value(text, "camera_speed_far=", EM4P_CAM_SPEED_FAR);
+    f->dynamic_lights = ini_value(text, "dynamic_lights=", 0);
+    f->lights_gain = ini_value(text, "dynamic_lights_gain=", EM4P_LIGHTS_GAIN);
+    int sun = ini_value(text, "dynamic_sun=", f->dynamic_lights ? EM4P_SUN_STRENGTH : 0); /* as the DLL reads it */
+    f->dynamic_sun = sun > 0;
+    f->sun_strength = sun > 0 ? sun : EM4P_SUN_STRENGTH;
+    f->fps_fixes = ini_value(text, "async_readback=", 0) && ini_value(text, "no_finish=", 0);
+}
+
+/* em4p.ini keys written by em4p_dll_apply; other lines (debug=, ...) are kept. */
+static const char *const INI_KEYS[] = {"borderless",     "qe_rotate",         "camera_inertia",
+                                       "camera_inertia_ms", "camera_speed",   "camera_speed_near",
+                                       "camera_speed_far",  "angle_fix",      "camera_tuning",
+                                       "dynamic_lights",    "dynamic_lights_gain", "dynamic_sun",
+                                       "async_readback",    "no_finish"};
+
+static int ini_ours(const char *line, size_t len)
+{
+    if (len && line[0] == '[')
+        return 1;
+    for (size_t i = 0; i < sizeof(INI_KEYS) / sizeof(INI_KEYS[0]); i++) {
+        size_t k = strlen(INI_KEYS[i]);
+        if (len > k && !strncmp(line, INI_KEYS[i], k) && line[k] == '=')
+            return 1;
+    }
+    return 0;
 }
 
 em4p_result em4p_dll_apply(const char *exe_path, const uint8_t *dll, size_t dll_size, const dll_features *want,
@@ -281,7 +308,8 @@ em4p_result em4p_dll_apply(const char *exe_path, const uint8_t *dll, size_t dll_
         return EM4P_ERR_IO;
     }
 
-    if (!want->borderless && !want->qe_rotate && !want->camera_inertia && !want->camera_speed && !want->angle_fix) { /* nothing left for the DLL */
+    if (!want->borderless && !want->qe_rotate && !want->camera_inertia && !want->camera_speed && !want->angle_fix &&
+        !want->dynamic_lights && !want->dynamic_sun && !want->fps_fixes) { /* nothing left for the DLL */
         if (st == BL_INSTALLED && fio_remove(dpath) != FIO_OK) {
             say(msg, msglen, "Cannot delete %s (is the game running?).", dpath);
             return EM4P_ERR_IO;
@@ -291,13 +319,35 @@ em4p_result em4p_dll_apply(const char *exe_path, const uint8_t *dll, size_t dll_
         return EM4P_OK;
     }
 
-    char text[320];
+    char text[4096];
     int n = snprintf(text, sizeof(text),
                      "[em4p]\r\nborderless=%d\r\nqe_rotate=%d\r\ncamera_inertia=%d\r\ncamera_inertia_ms=%d\r\n"
-                     "camera_speed=%d\r\ncamera_speed_near=%d\r\ncamera_speed_far=%d\r\nangle_fix=%d\r\n",
+                     "camera_speed=%d\r\ncamera_speed_near=%d\r\ncamera_speed_far=%d\r\nangle_fix=%d\r\n"
+                     "dynamic_lights=%d\r\ndynamic_lights_gain=%d\r\ndynamic_sun=%d\r\nasync_readback=%d\r\n"
+                     "no_finish=%d\r\n",
                      want->borderless ? 1 : 0, want->qe_rotate ? 1 : 0, want->camera_inertia ? 1 : 0,
                      want->camera_inertia_ms, want->camera_speed ? 1 : 0, want->camera_speed_near,
-                     want->camera_speed_far, want->angle_fix ? 1 : 0);
+                     want->camera_speed_far, want->angle_fix ? 1 : 0, want->dynamic_lights ? 1 : 0,
+                     want->lights_gain, want->dynamic_sun ? want->sun_strength : 0, want->fps_fixes ? 1 : 0,
+                     want->fps_fixes ? 1 : 0);
+    /* keep the lines we do not write (debug=, night_lights=, ...) */
+    uint8_t *old = NULL;
+    size_t old_n = 0;
+    if (fio_read(ini, &old, &old_n) == FIO_OK) {
+        const char *p = (const char *)old, *end = p + old_n;
+        while (p < end) {
+            const char *e = p;
+            while (e < end && *e != '\r' && *e != '\n')
+                e++;
+            size_t len = (size_t)(e - p);
+            if (len && !ini_ours(p, len) && n + (int)len + 2 < (int)sizeof(text))
+                n += snprintf(text + n, sizeof(text) - (size_t)n, "%.*s\r\n", (int)len, p);
+            p = e;
+            while (p < end && (*p == '\r' || *p == '\n'))
+                p++;
+        }
+        free(old);
+    }
     fio_status fs = fio_write_atomic(ini, (const uint8_t *)text, (size_t)n);
     if (fs == FIO_OK)
         fs = fio_write_atomic(dpath, dll, dll_size);
@@ -305,9 +355,12 @@ em4p_result em4p_dll_apply(const char *exe_path, const uint8_t *dll, size_t dll_
         say(msg, msglen, "Cannot write next to the game: %s.", fio_status_str(fs));
         return EM4P_ERR_IO;
     }
-    say(msg, msglen, "dinput8.dll installed (borderless %s, Q/E %s, camera inertia %s, camera speed by zoom %s).",
+    say(msg, msglen,
+        "dinput8.dll installed (borderless %s, Q/E %s, camera inertia %s, camera speed by zoom %s, dynamic lights "
+        "%s, dynamic sun %s, FPS fixes %s).",
         want->borderless ? "on" : "off", want->qe_rotate ? "on" : "off", want->camera_inertia ? "on" : "off",
-        want->camera_speed ? "on" : "off");
+        want->camera_speed ? "on" : "off", want->dynamic_lights ? "on" : "off", want->dynamic_sun ? "on" : "off",
+        want->fps_fixes ? "on" : "off");
     return EM4P_OK;
 }
 
